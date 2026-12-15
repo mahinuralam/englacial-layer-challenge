@@ -1,0 +1,1166 @@
+#%% md
+# IS 755 HW3: Englacial layer annotation (iHARP challenge on Codabench)
+
+**Task.** For every Greenland ice-penetrating radar image (radargram) output a binary mask of the englacial-layer pixels. The challenge scores exact pixel overlap (IoU, precision, recall, F1) between the predicted mask and an expert's mask, averaged over the images.
+
+**What this notebook does, in order**
+
+| section | content | rubric item |
+|---|---|---|
+| 1 | download the 70 training pairs and the starter kit | |
+| 2 | exploratory data analysis: overlays, intensity histograms, SNR, entropy, mask statistics | EDA |
+| 3 | 80/20 split by flight segment, and the metrics | |
+| 4 | the starter-kit baseline (Attention U-Net on 128x128 tiles) | baseline |
+| 5 | our model: residual attention U-Net with a transformer bottleneck, and a ConvNeXt-encoder U-Net | model design |
+| 6 | training code and training on the 80 % part | implementation |
+| 7 | validation results against the baseline | 80/20 comparison |
+| 8 | 5-fold cross-validation results that fixed the settings (recorded, not re-run here) | |
+| 9 | final networks on all 70 frames and the Codabench zip | submission |
+
+**How to run.** Runtime > Change runtime type > GPU, then Runtime > Run all. Nothing has to be installed: the notebook uses PyTorch, torchvision, NumPy, SciPy, pandas, Pillow and Matplotlib, which Colab provides. The saved outputs below come from one complete run on an NVIDIA RTX 5090 (32 GB), where everything takes about 40 minutes; more than half of that is the starter baseline (up to 300 epochs on small tiles). It has not been timed on a Colab GPU.
+
+**GPU memory.** Our networks train on batches of four 1024 x 896 crops, which needs about 15 GB for the U-Net and 17 GB for the ConvNeXt U-Net. On a GPU with less than 20 GB, such as Colab's T4, the first cell switches by itself to batches of two crops and twice the iterations (`LOW_MEMORY`): the networks then see the same number of crops and need 8 to 9 GB. That setting was run once from start to finish as a check, on the same machine and not on a T4: the ensemble reached a macro IoU of 0.18 on the validation frames, and the package was built and passed its check. On a slow GPU, lower `BASELINE_MAX_EPOCHS` for a quick look.
+
+#%% code
+import os, sys, re, json, math, time, zipfile, shutil, subprocess, warnings, importlib.util, urllib.request, urllib.error
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from scipy import ndimage as ndi
+
+BASELINE_MAX_EPOCHS = 300
+BASELINE_PATIENCE = 30
+ITERS = 800                  # iterations per network of ours (chosen by cross-validation, section 8)
+BATCH = 4
+LOW_MEMORY = None            # None: decided from the GPU below. True: batch 2 and twice the iterations (8 to 9 GB)
+CROP_H, CROP_W = 1024, 896
+THRESHOLD = 0.25             # probability threshold of our networks (chosen by cross-validation)
+TRAIN_FINAL = True           # section 9: train on all 70 frames and build the Codabench zip
+
+IN_COLAB = "google.colab" in sys.modules
+ROOT = Path(os.environ.get("ENGLACIAL_ROOT", "/content/englacial" if IN_COLAB else "englacial")).resolve()
+RAW, MASKS = ROOT / "data/train/Raw-Images", ROOT / "data/train/Expert-Mask-Images"
+STARTER, OUT = ROOT / "starter_kit", ROOT / "out"
+for d in (RAW, MASKS, OUT / "code/src", OUT / "code/scripts", OUT / "figures"):
+    d.mkdir(parents=True, exist_ok=True)
+os.chdir(OUT)
+torch.hub.set_dir(str(ROOT / "pretrained"))
+
+assert torch.cuda.is_available(), "Switch the runtime to a GPU: Runtime > Change runtime type"
+device = torch.device("cuda")
+GPU_GB = torch.cuda.get_device_properties(0).total_memory / 2 ** 30
+if LOW_MEMORY is None:
+    LOW_MEMORY = GPU_GB < 20                    # batch 4 needs 15 to 17 GB, more than a 15 GB T4 has
+if LOW_MEMORY:
+    BATCH, ITERS = BATCH // 2, ITERS * 2        # the networks see the same number of crops
+plt.rcParams.update({"figure.dpi": 90, "font.size": 10, "axes.spines.top": False, "axes.spines.right": False})
+RESULTS = {}
+T_START = time.time()
+
+
+def show(fig, name):
+    """Save a figure for the report and display it."""
+    fig.savefig(OUT / "figures" / (name + ".png"), dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+print("torch {} | {} | {:.0f} GB | our networks: batch {}, {} iterations".format(
+    torch.__version__, torch.cuda.get_device_name(0), GPU_GB, BATCH, ITERS))
+
+#%% md
+## 1. Data and starter kit
+
+The training set is 70 radargrams and 70 expert masks (PNG) in the organisers' public Google Drive folder. The list below gives, per pair, the file stem, the Drive id and byte size of the radargram, and the Drive id and byte size of the mask. Every downloaded file is checked for the PNG signature and for its exact size. Files that are already present and correct are not downloaded again. If Google answers with a web page instead of a PNG (quota or sign-in), the cell stops: in that case download the two folders by hand into `data/train/Raw-Images` and `data/train/Expert-Mask-Images`.
+
+#%% code
+MANIFEST = """
+@@MANIFEST@@
+"""
+PAIRS = [(p[0], p[1], int(p[2]), p[3], int(p[4])) for p in (line.split() for line in MANIFEST.strip().splitlines())]
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def file_ok(path, size):
+    return path.is_file() and path.stat().st_size == size and path.read_bytes()[:8] == PNG_SIG
+
+
+def fetch(file_id):
+    url = "https://drive.google.com/uc?export=download&id=" + file_id
+    request = urllib.request.Request(url, headers={"User-Agent": "python-urllib"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        kind, body = response.headers.get("Content-Type", ""), response.read()
+    head = body[:512].lstrip().lower()
+    if "text/html" in kind.lower() or head.startswith(b"<!doctype") or head.startswith(b"<html"):
+        raise RuntimeError("Google returned a web page instead of a PNG; download the folders by hand")
+    return body
+
+
+def download_all(pause=1.0, retries=4):
+    fetched = present = 0
+    for stem, raw_id, raw_size, mask_id, mask_size in PAIRS:
+        for file_id, size, folder in ((raw_id, raw_size, RAW), (mask_id, mask_size, MASKS)):
+            path = folder / (stem + ".png")
+            if file_ok(path, size):
+                present += 1
+                continue
+            for attempt in range(1, retries + 1):
+                try:
+                    body = fetch(file_id)
+                    if body[:8] != PNG_SIG or len(body) != size:
+                        raise ValueError("not the expected PNG ({} bytes, expected {})".format(len(body), size))
+                    path.write_bytes(body)
+                    fetched += 1
+                    break
+                except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as err:
+                    print("  {} attempt {}/{} failed: {}".format(path.name, attempt, retries, err))
+                    if attempt == retries:
+                        raise
+                    time.sleep(3 * pause * attempt)
+            time.sleep(pause)
+    return fetched, present
+
+
+fetched, present = download_all()
+print("{} pairs in the list | downloaded {} files, {} were already present".format(len(PAIRS), fetched, present))
+assert all(file_ok(RAW / (p[0] + ".png"), p[2]) and file_ok(MASKS / (p[0] + ".png"), p[4]) for p in PAIRS)
+print("all {} radargrams and {} masks have the listed size and a PNG signature".format(len(PAIRS), len(PAIRS)))
+
+#%% md
+The starter kit (the organisers' repository) provides the baseline network and its inference script. Its training script is not published; section 4 trains the baseline with the settings the kit documents.
+
+#%% code
+if not (STARTER / "baseline_model.py").exists():
+    subprocess.run(["git", "clone", "-q", "https://github.com/iharp-institute/iHARP-AI-Advanced-Challenge", str(STARTER)], check=True)
+    subprocess.run(["git", "-C", str(STARTER), "checkout", "-q", "d9ee981"], check=True)   # the version this work used
+print("starter kit:", sorted(p.name for p in STARTER.iterdir() if not p.name.startswith((".", "__"))))
+print((STARTER / "how_to_run_the_code.txt").read_text().split("Inference")[0].strip())
+
+#%% md
+## 2. Exploratory data analysis
+
+All 70 pairs fit in memory (about 100 MB), so they are loaded once.
+
+#%% code
+STEMS = sorted(p[0] for p in PAIRS)
+X = np.stack([np.asarray(Image.open(RAW / (s + ".png")).convert("L")) for s in STEMS])
+mask_values = set()
+Y = []
+for s in STEMS:
+    m = np.asarray(Image.open(MASKS / (s + ".png")).convert("L"))
+    mask_values |= set(np.unique(m).tolist())
+    Y.append(m > 0)
+Y = np.stack(Y)
+SEGMENT = [s[5:16] for s in STEMS]             # Data_20120330_02_002 -> flight segment 20120330_02
+IDX = {s: i for i, s in enumerate(STEMS)}
+H, W = X.shape[1:]
+
+modes = {Image.open(RAW / (s + ".png")).mode for s in STEMS} | {Image.open(MASKS / (s + ".png")).mode for s in STEMS}
+print("radargrams {} {} | masks {} {} | PIL modes {} | mask values {}".format(X.shape, X.dtype, Y.shape, Y.dtype, modes, sorted(mask_values)))
+print("{} frames from {} flight segments on {} flight days (CReSIS 2012 Greenland P-3 season)".format(
+    len(STEMS), len(set(SEGMENT)), len({s[:8] for s in SEGMENT})))
+consecutive = sum(1 for a, b in zip(STEMS, STEMS[1:]) if a[:16] == b[:16] and int(b[17:]) - int(a[17:]) == 1)
+print("pairs of consecutive frames of one segment:", consecutive)
+RESULTS["data"] = {"frames": len(STEMS), "height": H, "width": W, "segments": len(set(SEGMENT)),
+                   "days": len({s[:8] for s in SEGMENT}), "consecutive_pairs": consecutive}
+
+#%% md
+### 2.1 Radargrams with their expert masks
+
+Three frames are shown: one with few labels, the median one, and the one with most labels. The grey scale is inverted (a strong echo is dark). The white areas at the top and bottom are padding, not data. The masks are drawn in red on the lower row.
+
+#%% code
+label_share = Y.reshape(len(Y), -1).mean(1) * 100
+order = np.argsort(label_share)
+picks = [int(order[len(order) // 10]), int(order[len(order) // 2]), int(order[-1])]
+
+
+def overlay(grey, mask, colour=(255, 30, 30)):
+    rgb = np.repeat(grey[:, :, None], 3, axis=2).copy()
+    rgb[mask] = colour
+    return rgb
+
+
+fig, axes = plt.subplots(2, 3, figsize=(15, 7.6))
+for col, i in enumerate(picks):
+    axes[0, col].imshow(X[i], cmap="gray", vmin=0, vmax=255, aspect="auto")
+    axes[0, col].set_title("{}\nlabelled pixels: {:.2f} %".format(STEMS[i], label_share[i]))
+    axes[1, col].imshow(overlay(X[i], Y[i]), aspect="auto")
+    for ax in axes[:, col]:
+        ax.set_xticks([]); ax.set_yticks([])
+axes[0, 0].set_ylabel("radargram"); axes[1, 0].set_ylabel("radargram + expert mask")
+fig.tight_layout()
+show(fig, "eda_overlays")
+
+#%% md
+A close-up of the median frame shows what a label is: a line two pixels thick that follows one dark band. Many bands that are just as visible have no label.
+
+#%% code
+i = picks[1]
+rows_, cols_ = np.nonzero(Y[i])
+r0 = int(np.clip(np.median(rows_) - 60, 0, H - 120)); c0 = int(np.clip(np.median(cols_) - 110, 0, W - 220))
+fig, axes = plt.subplots(1, 2, figsize=(13, 3.8))
+axes[0].imshow(X[i, r0:r0 + 120, c0:c0 + 220], cmap="gray", vmin=0, vmax=255, interpolation="nearest")
+axes[0].set_title("radargram, rows {}-{}, columns {}-{}".format(r0, r0 + 120, c0, c0 + 220))
+axes[1].imshow(overlay(X[i], Y[i])[r0:r0 + 120, c0:c0 + 220], interpolation="nearest")
+axes[1].set_title("with the expert mask")
+for ax in axes:
+    ax.set_xticks([]); ax.set_yticks([])
+fig.tight_layout()
+show(fig, "eda_zoom")
+
+#%% md
+### 2.2 Per-image statistics
+
+One pass over the 70 pairs collects everything the following figures use.
+
+- **Padding**: rows of pure white (255) at the top and bottom of each column are not data.
+- **Entropy**: Shannon entropy of the 8-bit grey histogram, in bits.
+- **SNR** (estimated). Echo strength is taken as `E = 255 - grey`. The noise floor is a band of 100 rows deep in the ice, above the fade at the bottom of the image, where no layers are visible: its mean is the noise level and its standard deviation (row means removed, outliers beyond 4 sigma clipped) the noise spread. `SNR = (mean E on the labelled layer pixels - noise level) / noise spread`, given in dB as `20 log10`.
+- **Contrast of a layer against its surroundings (CNR)**: mean echo on the labelled pixels minus mean echo of unlabelled pixels within 6 rows above or below, divided by the speckle spread (standard deviation of the difference between horizontally neighbouring pixels, divided by sqrt 2).
+- **Offset between label and dark band**: the grey profile across every 2-pixel label run is averaged over the image after removing the slow trend (15-row mean), and the position of its minimum is taken relative to the centre of the label.
+
+#%% code
+def padding_rows(raw):
+    """White rows at the top and bottom of every column, and the mask of data pixels."""
+    white = raw == 255
+    h = raw.shape[0]
+    top = np.where(white.all(0), h, np.argmin(white, axis=0))
+    bottom = np.where(white.all(0), h, np.argmin(white[::-1], axis=0))
+    rows = np.arange(h)[:, None]
+    return top, bottom, (rows >= top[None]) & (rows < (h - bottom)[None])
+
+
+def entropy_bits(values):
+    hist = np.bincount(values.ravel(), minlength=256).astype(float)
+    p = hist[hist > 0] / hist.sum()
+    return float(-(p * np.log2(p)).sum())
+
+
+def clipped_std(x):
+    x = np.asarray(x, np.float32).ravel()
+    mad = max(float(np.median(np.abs(x - np.median(x)))), 1.0)
+    return float(x[np.abs(x - np.median(x)) <= 4 * 1.4826 * mad].std())
+
+
+def vertical_runs(m):
+    """Foreground runs along each column: column, first row, row after the last."""
+    h, w = m.shape
+    p = np.zeros((h + 2, w), np.int8)
+    p[1:-1] = m
+    d = np.diff(p, axis=0)
+    col, start = np.nonzero(d.T == 1)
+    _, end = np.nonzero(d.T == -1)
+    return col, start, end
+
+
+def iou(a, b):
+    union = np.count_nonzero(a | b)
+    return np.count_nonzero(a & b) / union if union else 1.0
+
+
+def moved(mask, rows=0, cols=0):
+    """mask moved down by rows and right by cols; what leaves the frame is dropped."""
+    out = np.zeros_like(mask)
+    src = mask[max(0, -rows):mask.shape[0] - max(0, rows), max(0, -cols):mask.shape[1] - max(0, cols)]
+    out[max(0, rows):max(0, rows) + src.shape[0], max(0, cols):max(0, cols) + src.shape[1]] = src
+    return out
+
+
+PROFILE = np.arange(-6, 8)       # rows around the top row of a 2-pixel label run (its centre is at +0.5)
+hist = {k: np.zeros(256) for k in ("data", "layer", "background")}
+run_lengths, layers_per_column, gaps, row_profile = [], [], [], []
+label_rows = np.zeros(H)
+records = []
+for stem, raw, m in zip(STEMS, X, Y):
+    top, bottom, valid = padding_rows(raw)
+    rawf = raw.astype(np.float32)
+    echo = 255.0 - rawf
+    rec = {"stem": stem, "segment": stem[5:16], "top_padding": float(np.median(top)), "bottom_padding": float(np.median(bottom))}
+
+    # mask statistics
+    rec["label_share_pct"] = 100.0 * m.mean()
+    rec["components"] = int(ndi.label(m, structure=np.ones((3, 3), bool))[1])
+    col, start, end = vertical_runs(m)
+    length = end - start
+    per_col = np.bincount(col, minlength=W)
+    same = col[1:] == col[:-1]
+    run_lengths.append(length); layers_per_column.append(per_col); gaps.append((start[1:] - end[:-1])[same])
+    rr, cc = np.nonzero(m)
+    label_rows += np.bincount(rr, minlength=H)
+    rec.update(layers_per_column=float(np.median(per_col)), first_label_row=int(rr.min()), last_label_row=int(rr.max()),
+               labelled_columns_pct=100.0 * m.any(0).mean())
+
+    # intensity
+    hist["data"] += np.bincount(raw[valid], minlength=256)
+    hist["layer"] += np.bincount(raw[m & valid], minlength=256)
+    hist["background"] += np.bincount(raw[~m & valid], minlength=256)
+    row_profile.append(np.where(valid.any(1), (rawf * valid).sum(1) / np.maximum(valid.sum(1), 1), np.nan))
+    rec.update(mean_grey=float(raw[valid].mean()), std_grey=float(raw[valid].std()),
+               entropy_bits=entropy_bits(raw[valid]), entropy_bits_with_padding=entropy_bits(raw))
+
+    # estimated SNR and contrast
+    last_valid = int(np.median(H - bottom))
+    lo, hi = max(last_valid - 260, 0), max(last_valid - 160, 1)
+    band = echo[lo:hi]
+    noise_level, noise_spread = float(band.mean()), clipped_std(band - band.mean(1, keepdims=True))
+    r0, r1 = int(rr.min()), int(rr.max()) + 1
+    near = ndi.binary_dilation(m, structure=np.ones((13, 1), bool)) & ~m & valid
+    speckle = float(np.diff(rawf[r0:r1], axis=1).std() / np.sqrt(2))
+    rec.update(noise_spread=noise_spread,
+               snr_layer_db=float(20 * np.log10(max((echo[m].mean() - noise_level) / noise_spread, 1e-6))),
+               snr_column_db=float(20 * np.log10(max((echo[r0:r1].mean() - noise_level) / noise_spread, 1e-6))),
+               cnr_layer=float((echo[m].mean() - echo[near].mean()) / max(speckle, 1e-6)))
+
+    # offset between the label and the dark band it follows
+    rec["trough_offset_rows"] = np.nan
+    two = (length == 2) & (start + PROFILE[0] >= 0) & (start + PROFILE[-1] < H)
+    if two.sum() >= 1000:
+        highpass = rawf - ndi.uniform_filter1d(rawf, 15, axis=0, mode="nearest")
+        profile = highpass[start[two][:, None] + PROFILE[None], col[two][:, None]].mean(0)
+        k = int(profile.argmin())
+        sub = 0.0
+        if 0 < k < len(PROFILE) - 1:
+            den = profile[k - 1] - 2 * profile[k] + profile[k + 1]
+            sub = float(0.5 * (profile[k - 1] - profile[k + 1]) / den) if den > 1e-6 else 0.0
+        offset = float(PROFILE[k] + sub - 0.5)
+        if profile[k] <= -1.0 and abs(offset) <= 4.5:
+            rec["trough_offset_rows"] = offset           # positive: the dark band lies below the label centre
+
+    # how exact-pixel IoU reacts to small changes of the true mask
+    rec.update(iou_shift_1_row=iou(moved(m, rows=1), m), iou_shift_2_rows=iou(moved(m, rows=2), m),
+               iou_shift_1_column=iou(moved(m, cols=1), m),
+               iou_thicker_by_1_row=iou(ndi.binary_dilation(m, structure=np.ones((3, 1), bool)), m))
+    records.append(rec)
+
+stats = pd.DataFrame(records).set_index("stem")
+run_lengths, layers_per_column, gaps = np.concatenate(run_lengths), np.concatenate(layers_per_column), np.concatenate(gaps)
+summary_columns = ["label_share_pct", "components", "layers_per_column", "first_label_row", "last_label_row", "top_padding",
+                   "bottom_padding", "mean_grey", "std_grey", "entropy_bits", "entropy_bits_with_padding", "snr_layer_db",
+                   "snr_column_db", "cnr_layer", "trough_offset_rows"]
+summary = stats[summary_columns].describe().loc[["min", "25%", "50%", "75%", "max"]].T
+display(summary.round(2))
+RESULTS["eda"] = {c: {"min": float(stats[c].min()), "median": float(stats[c].median()), "max": float(stats[c].max())}
+                  for c in summary_columns}
+
+#%% md
+### 2.3 Intensity
+
+#%% code
+fig, axes = plt.subplots(1, 3, figsize=(16, 4))
+grey = np.arange(256)
+for key, colour, name in (("data", "0.35", "all data pixels"), ("background", "tab:blue", "unlabelled pixels"),
+                          ("layer", "tab:red", "labelled layer pixels")):
+    axes[0].plot(grey, hist[key] / hist[key].sum(), color=colour, label=name)
+axes[0].set_xlabel("grey value (0 = strongest echo)"); axes[0].set_ylabel("share of pixels"); axes[0].legend(frameon=False)
+axes[0].set_title("Grey-value histograms, 70 frames pooled")
+
+profile = np.array(row_profile)
+with warnings.catch_warnings():                 # rows that are padding in every frame have no value
+    warnings.simplefilter("ignore", RuntimeWarning)
+    low, mid, high = (np.nanpercentile(profile, q, axis=0) for q in (10, 50, 90))
+axes[1].fill_betweenx(np.arange(H), low, high, color="0.8")
+axes[1].plot(mid, np.arange(H), color="k")
+axes[1].invert_yaxis(); axes[1].set_xlabel("mean grey of the row"); axes[1].set_ylabel("row (depth)")
+axes[1].set_title("Grey value by depth: median and 10-90 % of frames")
+
+axes[2].scatter(stats["mean_grey"], stats["std_grey"], c=stats["label_share_pct"], cmap="viridis", s=28)
+axes[2].set_xlabel("mean grey of the frame (data pixels)"); axes[2].set_ylabel("standard deviation")
+axes[2].set_title("Per frame; colour = labelled share (%)")
+fig.colorbar(axes[2].collections[0], ax=axes[2])
+fig.tight_layout()
+show(fig, "eda_intensity")
+print("mean grey on labelled pixels {:.1f}, on unlabelled data pixels {:.1f}".format(
+    (hist["layer"] * grey).sum() / hist["layer"].sum(), (hist["background"] * grey).sum() / hist["background"].sum()))
+RESULTS["eda"]["mean_grey_layer"] = float((hist["layer"] * grey).sum() / hist["layer"].sum())
+RESULTS["eda"]["mean_grey_background"] = float((hist["background"] * grey).sum() / hist["background"].sum())
+
+#%% md
+### 2.4 Estimated SNR, contrast and entropy
+
+#%% code
+fig, axes = plt.subplots(1, 4, figsize=(17, 3.6))
+for ax, column, title, unit in ((axes[0], "snr_layer_db", "SNR of the labelled layers", "dB"),
+                                (axes[1], "snr_column_db", "SNR of the labelled depth range", "dB"),
+                                (axes[2], "cnr_layer", "Layer against its surroundings", "speckle sigmas"),
+                                (axes[3], "entropy_bits", "Image entropy (data pixels)", "bits")):
+    ax.hist(stats[column], bins=16, color="tab:blue", alpha=0.85)
+    ax.axvline(stats[column].median(), color="k", ls="--", lw=1)
+    ax.set_title("{}\nmedian {:.2f} {}".format(title, stats[column].median(), unit)); ax.set_xlabel(unit); ax.set_ylabel("frames")
+fig.tight_layout()
+show(fig, "eda_snr_entropy")
+
+#%% md
+### 2.5 Mask statistics
+
+#%% code
+fig, axes = plt.subplots(2, 3, figsize=(16, 7.4))
+ax = axes[0, 0]
+ax.hist(stats["label_share_pct"], bins=20, color="tab:red", alpha=0.85)
+ax.set_title("Labelled pixels per frame\nmin {:.3f} %, median {:.2f} %, max {:.2f} %".format(
+    stats["label_share_pct"].min(), stats["label_share_pct"].median(), stats["label_share_pct"].max()))
+ax.set_xlabel("% of the frame"); ax.set_ylabel("frames")
+
+ax = axes[0, 1]
+thickness = np.bincount(np.minimum(run_lengths, 6), minlength=7)[1:] / len(run_lengths) * 100
+ax.bar(["1", "2", "3", "4", "5", "6+"], thickness, color="tab:red", alpha=0.85)
+ax.set_title("Line thickness (vertical run length)\n2 px: {:.0f} %, 3 px: {:.0f} %".format(thickness[1], thickness[2]))
+ax.set_xlabel("pixels"); ax.set_ylabel("% of runs")
+
+ax = axes[0, 2]
+ax.hist(layers_per_column, bins=np.arange(0, layers_per_column.max() + 2) - 0.5, color="tab:red", alpha=0.85)
+ax.set_title("Labelled layers per column\nmedian {:.0f}, max {}".format(np.median(layers_per_column), layers_per_column.max()))
+ax.set_xlabel("layers"); ax.set_ylabel("columns")
+
+ax = axes[1, 0]
+ax.hist(np.minimum(gaps, 40), bins=np.arange(0, 42) - 0.5, color="tab:red", alpha=0.85)
+ax.set_title("Unlabelled rows between neighbouring layers\nmedian {:.0f}; {:.0f} % are 2 rows or fewer".format(
+    np.median(gaps), 100 * (gaps <= 2).mean()))
+ax.set_xlabel("rows (40 = 40 or more)"); ax.set_ylabel("gaps")
+
+ax = axes[1, 1]
+ax.hist(stats["components"], bins=20, color="tab:red", alpha=0.85)
+ax.set_title("Connected line pieces per frame\nmedian {:.0f}, range {}-{}".format(
+    stats["components"].median(), stats["components"].min(), stats["components"].max()))
+ax.set_xlabel("pieces"); ax.set_ylabel("frames")
+
+ax = axes[1, 2]
+ax.plot(label_rows / label_rows.sum() * 100, np.arange(H), color="tab:red")
+ax.invert_yaxis(); ax.set_xlabel("% of all labelled pixels"); ax.set_ylabel("row")
+ax.set_title("Where labels lie: rows {} to {}".format(int(stats["first_label_row"].min()), int(stats["last_label_row"].max())))
+fig.tight_layout()
+show(fig, "eda_masks")
+RESULTS["eda"].update(thickness_pct=[float(t) for t in thickness], layers_per_column_median=float(np.median(layers_per_column)),
+                      layers_per_column_max=int(layers_per_column.max()), gap_median=float(np.median(gaps)),
+                      gap_le2_pct=float(100 * (gaps <= 2).mean()), background_pct=float(100 - stats["label_share_pct"].mean()),
+                      cnr_le0_frames=int((stats["cnr_layer"] <= 0).sum()))
+print("frames where the labelled lines are not darker than their surroundings (CNR <= 0): {} of {}".format(
+    RESULTS["eda"]["cnr_le0_frames"], len(stats)))
+
+#%% md
+### 2.6 Two properties of the labels that decide what the metric can reach
+
+**The labels are not registered to the dark bands to the pixel.** Within one frame the offset between label and band is nearly constant, but it differs from frame to frame by up to a few rows. **The metric counts exact pixels**, so a perfect mask that is moved by a single row loses most of its score.
+
+#%% code
+fig, axes = plt.subplots(1, 2, figsize=(13, 3.8))
+offsets = stats["trough_offset_rows"].dropna()
+axes[0].hist(offsets, bins=np.arange(-2, 4.5, 0.25), color="tab:purple", alpha=0.85)
+axes[0].axvline(offsets.median(), color="k", ls="--", lw=1)
+axes[0].set_title("Dark band relative to the label centre, per frame\n{} measurable frames, median {:+.2f} rows, std {:.2f}".format(
+    len(offsets), offsets.median(), offsets.std()))
+axes[0].set_xlabel("rows (positive: band lies below the label)"); axes[0].set_ylabel("frames")
+
+names = {"iou_shift_1_column": "moved 1 column", "iou_thicker_by_1_row": "1 row thicker\n(above and below)",
+         "iou_shift_1_row": "moved 1 row", "iou_shift_2_rows": "moved 2 rows"}
+values = [stats[k].mean() for k in names]
+axes[1].bar(list(names.values()), values, color="tab:purple", alpha=0.85)
+for k, v in enumerate(values):
+    axes[1].text(k, v + 0.02, "{:.2f}".format(v), ha="center")
+axes[1].set_ylim(0, 1.05); axes[1].set_ylabel("IoU against the true mask")
+axes[1].set_title("Score of the true mask after a small change (mean of 70 frames)")
+fig.tight_layout()
+show(fig, "eda_alignment")
+RESULTS["eda"].update({k: float(stats[k].mean()) for k in names},
+                      offset_frames=int(len(offsets)), offset_median=float(offsets.median()), offset_std=float(offsets.std()),
+                      offset_ge1_frames=int((np.abs(offsets - offsets.median()) >= 1).sum()))
+
+#%% md
+### 2.7 What the analysis says
+
+- **Format.** All radargrams and masks are 1024 x 1408 pixels, 8-bit grey. Masks contain only 0 and 255. A strong echo is dark; white rows at the top (above the ice surface) and at the bottom are padding.
+- **Class balance.** Labelled pixels are about 2 % of a frame in the median and at most about 9 %. Background dominates, so the loss needs a term that is not swamped by it (Dice), and accuracy is useless as a measure.
+- **Shape.** Labels are lines 2 pixels thick, with a median of 10 layers above one another per column, often only a few rows apart. They are long and nearly horizontal: recognising one needs context along the layer, far more than a 128-pixel tile gives.
+- **Intensity.** A labelled pixel is on average about 30 grey levels darker than an unlabelled one, less than one standard deviation of a frame, so the two histograms overlap widely. The layers are far above the noise floor (SNR of 21 to 33 dB), but against the pixels a few rows above and below it a labelled line stands out by only about one speckle standard deviation in the median, and in 21 of the 70 frames not at all. Grey value alone cannot separate layer from background; the pattern along the layer has to.
+- **Incomplete labels.** The overlays show many visible bands without a label, and frames differ a lot in how many layers were traced. A network that marks every visible layer is punished with false positives.
+- **Row offsets.** The labels follow the dark bands, but with an offset that changes between frames (and, as section 6 uses, mostly between flights). With exact-pixel scoring a one-row error costs about two thirds of the score, so these offsets cap what any model can reach.
+
+#%% md
+## 3. The 80/20 split and the metrics
+
+Consecutive frames of one flight segment share 52 to 86 columns of the same radar data, so a random split would put nearly identical pixels on both sides. The split is therefore **by flight segment**: 14 validation frames (20 %) from 7 segments that have no frame in the training part, chosen so that their label density resembles the whole set. The other 56 frames are for training.
+
+#%% code
+VAL = """Data_20120411_02_003 Data_20120411_02_015 Data_20120411_02_044 Data_20120411_02_057 Data_20120411_02_058
+Data_20120417_02_007 Data_20120417_02_008 Data_20120417_02_036 Data_20120425_01_063 Data_20120425_01_064
+Data_20120502_02_010 Data_20120508_04_008 Data_20120508_05_001 Data_20120508_07_023""".split()
+TRAIN = [s for s in STEMS if s not in VAL]
+VAL_IDX, TRAIN_IDX = [IDX[s] for s in VAL], [IDX[s] for s in TRAIN]
+assert not {s[5:16] for s in VAL} & {s[5:16] for s in TRAIN}, "a flight segment is on both sides"
+split_table = pd.DataFrame({
+    "frames": [len(TRAIN), len(VAL)], "flight segments": [len({s[5:16] for s in TRAIN}), len({s[5:16] for s in VAL})],
+    "labelled share, median (%)": [stats.loc[TRAIN, "label_share_pct"].median(), stats.loc[VAL, "label_share_pct"].median()],
+    "labelled share, mean (%)": [stats.loc[TRAIN, "label_share_pct"].mean(), stats.loc[VAL, "label_share_pct"].mean()]},
+    index=["training (80 %)", "validation (20 %)"])
+display(split_table.round(2))
+RESULTS["split"] = {"train": len(TRAIN), "val": len(VAL), "val_stems": VAL,
+                    "train_segments": len({s[5:16] for s in TRAIN}), "val_segments": len({s[5:16] for s in VAL}),
+                    "train_share_median": float(stats.loc[TRAIN, "label_share_pct"].median()),
+                    "val_share_median": float(stats.loc[VAL, "label_share_pct"].median())}
+
+#%% md
+**Metrics.** As in the organisers' scoring program: per image, IoU, precision, recall and F1 from exact pixel counts with layer pixels as the positive class; the reported value is the **mean over the images** (macro). The pooled value over all pixels (micro) is given next to it. An image where both masks are empty scores 1.
+
+#%% code
+def counts(pred, truth):
+    return int((pred & truth).sum()), int((pred & ~truth).sum()), int((~pred & truth).sum())
+
+
+def from_counts(tp, fp, fn):
+    if tp + fp + fn == 0:
+        return 1.0, 1.0, 1.0, 1.0
+    return (tp / (tp + fp + fn), tp / (tp + fp) if tp + fp else 0.0, tp / (tp + fn) if tp + fn else 0.0,
+            2 * tp / (2 * tp + fp + fn))
+
+
+def score(preds, idx):
+    """preds: boolean masks for the frames idx -> macro and micro metrics and the per-image IoU."""
+    per_image = [counts(p, Y[i]) for p, i in zip(preds, idx)]
+    each = np.array([from_counts(*c) for c in per_image])
+    macro, micro = each.mean(axis=0), from_counts(*[int(v) for v in np.sum(per_image, axis=0)])
+    return {"macro_iou": float(macro[0]), "macro_p": float(macro[1]), "macro_r": float(macro[2]), "macro_f1": float(macro[3]),
+            "micro_iou": micro[0], "micro_f1": micro[3], "per_image_iou": [float(v) for v in each[:, 0]]}
+
+#%% md
+## 4. The starter-kit baseline
+
+The baseline is the kit's Attention U-Net (4 levels, 32 base filters, no normalisation layers, grey value divided by 255 as the only input), trained on 128 x 128 tiles. The kit publishes the network and the inference script but not the training script, so the cell below trains it with the settings the kit documents: tile 128, base filters 32, batch 2, learning rate 1e-4, at most 300 epochs, patience 30. The kit's command also asks for 2 folds; here the baseline is trained once, on the 80 % part, because the assignment asks for an 80/20 comparison.
+
+Choices the kit does not document, made here: Adam with a constant learning rate; cross-entropy plus soft Dice loss; non-overlapping tiles (88 per frame) without augmentation; the epoch with the best validation IoU is kept. Prediction then runs the kit's own `baseline_model.py` exactly as the scoring server calls it (sliding 128 x 128 window, stride 64, threshold 0.5).
+
+#%% code
+spec = importlib.util.spec_from_file_location("starter_baseline_model", str(STARTER / "baseline_model.py"))
+starter = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(starter)
+torch.backends.cudnn.enabled = True       # the kit's file switches cuDNN off, which only the scoring server needs
+TILE, BASE_FILTERS, BASE_BATCH, BASE_LR = 128, 32, 2, 1e-4
+
+
+def tiles(idx):
+    """Non-overlapping 128x128 tiles of the listed frames (1024x1408 -> 8 x 11 = 88 per frame), on the GPU."""
+    def cut(a):
+        a = a[idx].reshape(len(idx), H // TILE, TILE, W // TILE, TILE).transpose(0, 1, 3, 2, 4)
+        return torch.from_numpy(np.ascontiguousarray(a.reshape(-1, TILE, TILE))).to(device)
+    return cut(X), cut(Y)
+
+
+def baseline_loss(logits, target):
+    prob = torch.sigmoid(logits)
+    dice = 1.0 - (2.0 * (prob * target).sum() + 1.0) / (prob.sum() + target.sum() + 1.0)
+    return F.binary_cross_entropy_with_logits(logits, target) + dice
+
+
+def baseline_batch(x, y, sel):
+    return x[sel].float().div_(255.0).unsqueeze(1), y[sel].float().unsqueeze(1)
+
+
+@torch.no_grad()
+def baseline_validate(model, x, y):
+    model.eval()
+    total, n, tp, fp, fn = 0.0, 0, 0, 0, 0
+    for k in range(0, len(x), BASE_BATCH):
+        xb, yb = baseline_batch(x, y, slice(k, k + BASE_BATCH))
+        logits = model(xb)
+        total += float(baseline_loss(logits, yb)); n += 1
+        pred, truth = logits >= 0, yb > 0.5
+        tp += int((pred & truth).sum()); fp += int((pred & ~truth).sum()); fn += int((~pred & truth).sum())
+    return total / n, tp / max(tp + fp + fn, 1)
+
+
+torch.manual_seed(0)
+xtr, ytr = tiles(TRAIN_IDX)
+xva, yva = tiles(VAL_IDX)
+baseline = starter.AttentionUNet(BASE_FILTERS).to(device)
+optimiser = torch.optim.Adam(baseline.parameters(), lr=BASE_LR)
+generator = torch.Generator().manual_seed(0)
+weights_dir = OUT / "baseline/weights"
+weights_dir.mkdir(parents=True, exist_ok=True)
+print("baseline: {:,} parameters | {} training tiles, {} validation tiles".format(
+    sum(p.numel() for p in baseline.parameters()), len(xtr), len(xva)))
+
+best, baseline_history, t0 = {"iou": -1.0, "epoch": 0, "loss": float("inf")}, [], time.time()
+for epoch in range(1, BASELINE_MAX_EPOCHS + 1):
+    baseline.train()
+    perm = torch.randperm(len(xtr), generator=generator).to(device)
+    running, n = torch.zeros((), device=device), 0
+    for k in range(0, len(perm), BASE_BATCH):
+        xb, yb = baseline_batch(xtr, ytr, perm[k:k + BASE_BATCH])
+        loss = baseline_loss(baseline(xb), yb)
+        optimiser.zero_grad(set_to_none=True)
+        loss.backward()
+        optimiser.step()
+        running += loss.detach(); n += 1
+    val_loss, val_iou = baseline_validate(baseline, xva, yva)
+    baseline_history.append({"epoch": epoch, "train_loss": float(running) / n, "val_loss": val_loss, "val_iou": val_iou})
+    # While nothing is predicted yet (IoU 0), a falling validation loss still counts as progress.
+    improved = val_iou > best["iou"] or (val_iou == 0.0 and best["iou"] == 0.0 and val_loss < best["loss"])
+    if improved:
+        best = {"iou": val_iou, "epoch": epoch, "loss": val_loss}
+        torch.save({"model": {k: v.detach().cpu() for k, v in baseline.state_dict().items()},
+                    "base_filters": BASE_FILTERS, "patch_size": TILE}, weights_dir / "model.pt")
+    if epoch % 10 == 0 or epoch == 1:
+        print("epoch {:3d} | train loss {:.4f} | validation loss {:.4f} | tile IoU {:.4f} | best {:.4f} at epoch {} | {:.1f} min".format(
+            epoch, float(running) / n, val_loss, val_iou, best["iou"], best["epoch"], (time.time() - t0) / 60))
+    if epoch - best["epoch"] >= BASELINE_PATIENCE:
+        print("early stop at epoch {}: no better validation IoU for {} epochs".format(epoch, BASELINE_PATIENCE))
+        break
+baseline_minutes = (time.time() - t0) / 60
+print("kept epoch {} (pooled tile IoU {:.4f}) | {:.1f} min".format(best["epoch"], best["iou"], baseline_minutes))
+del xtr, ytr, xva, yva, baseline, optimiser
+torch.cuda.empty_cache()
+
+#%% code
+def load_predictions(folder, idx):
+    return [np.asarray(Image.open(Path(folder) / (STEMS[i] + "_pred.png")).convert("L")) > 0 for i in idx]
+
+
+# The kit's inference script, called as the scoring server calls it, on all 70 frames.
+done = subprocess.run([sys.executable, "-I", str(STARTER / "baseline_model.py"), "--weights_dir", str(weights_dir),
+                       "--images", str(RAW), "--output", str(OUT / "baseline/pred")], capture_output=True, text=True)
+print((done.stdout.strip().splitlines() or [done.stderr[-400:]])[-1])
+BASE_VAL = score(load_predictions(OUT / "baseline/pred", VAL_IDX), VAL_IDX)
+BASE_TRAIN = score(load_predictions(OUT / "baseline/pred", TRAIN_IDX), TRAIN_IDX)
+for name, s in (("validation, 14 frames", BASE_VAL), ("training, 56 frames", BASE_TRAIN)):
+    print("baseline on {:22s} macro IoU {:.4f} P {:.4f} R {:.4f} F1 {:.4f} | micro IoU {:.4f}".format(
+        name, s["macro_iou"], s["macro_p"], s["macro_r"], s["macro_f1"], s["micro_iou"]))
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.4))
+epochs = [h["epoch"] for h in baseline_history]
+axes[0].plot(epochs, [h["train_loss"] for h in baseline_history], label="training")
+axes[0].plot(epochs, [h["val_loss"] for h in baseline_history], label="validation")
+axes[0].set_xlabel("epoch"); axes[0].set_ylabel("cross-entropy + Dice loss"); axes[0].legend(frameon=False)
+axes[1].plot(epochs, [h["val_iou"] for h in baseline_history], color="tab:green")
+axes[1].axvline(best["epoch"], color="k", ls="--", lw=1)
+axes[1].set_xlabel("epoch"); axes[1].set_ylabel("validation IoU on tiles (pooled)")
+fig.suptitle("Starter baseline: training on 128 x 128 tiles")
+fig.tight_layout()
+show(fig, "baseline_training")
+RESULTS["baseline"] = {"val": BASE_VAL, "train": BASE_TRAIN, "best_epoch": best["epoch"], "epochs_run": len(baseline_history),
+                       "minutes": baseline_minutes, "history": baseline_history}
+
+#%% md
+The leaderboard's own baseline entry has IoU 0.14, precision 0.23, recall 0.27, F1 0.24. Our re-trained baseline lands close to that on the validation frames, so it is a fair stand-in for the comparison in section 7.
+
+## 5. Our model
+
+### 5.1 Design and rationale
+
+What the data analysis and the baseline say:
+
+1. **Context.** A layer is a long, nearly horizontal line and many similar lines lie a few rows apart; which of them the expert traced can only be judged from a long stretch of the layer and from its place in the stack. The baseline sees 128 x 128 tiles. Our networks train on **full-height crops, 1024 x 896**, and predict a whole frame in one pass.
+2. **Depth and width of the U-Net.** Six resolution levels (down to 1/32) give every output pixel a view of the whole frame height. Each level has two **residual blocks with batch normalisation**, which lets the network train at a learning rate ten times that of the baseline. Skip connections pass through **additive attention gates**, as in the Attention U-Net of the starter kit.
+3. **Global context.** At the coarsest level (32 x 28 positions for a training crop, 32 x 44 for a whole frame) two **transformer encoder layers** let every position see every other one, so the network can relate a layer to the surface, the bed and the layers around it.
+4. **Inputs that carry geometry.** Besides the standardised grey value the network gets a mask of the data pixels (so padding is not mistaken for ice) and the **depth in rows below the top padding**. Labels exist only in a certain depth range, and the padding tells where the surface is.
+5. **Loss.** Cross-entropy plus soft Dice per image, because 97 % of the pixels are background.
+6. **A second kind of network for the ensemble.** The same decoder on a **ConvNeXt-Tiny encoder pretrained on ImageNet** (its last, widest stage removed). ConvNeXt starts at 1/4 resolution, too coarse for 2-pixel lines, so two residual levels trained from scratch supply the full- and half-resolution features. In cross-validation this network is no better than the first one, but it makes different errors, so averaging the two kinds gains more than averaging two copies of one.
+7. **Size.** The scoring server ran only zips of about 30 MB, so the channel count of the deep levels is capped at 256 (16.1 million parameters instead of 42.5). Cross-validation showed no loss from the cap (section 8).
+
+The file `seg_models.py` written below holds the networks. It uses only `torch`, because the same text is pasted into the submission's `model.py`, which has to run on the server's PyTorch 1.6.
+
+### 5.2 Inputs and building blocks
+
+#%% writefile code/src/seg_models.py A
+
+#%% md
+### 5.3 Transformer bottleneck
+
+Self-attention is written out by hand so that the same code runs on PyTorch 1.6 (the server) and on current versions.
+
+#%% writefile code/src/seg_models.py B
+
+#%% md
+### 5.4 Residual attention U-Net
+
+#%% writefile code/src/seg_models.py C
+
+#%% md
+### 5.5 U-Net on a ConvNeXt encoder
+
+#%% writefile code/src/seg_models.py D
+
+#%% md
+### 5.6 Building a network from its settings, and storing weights compactly
+
+`pack_state` stores each large weight tensor as integer codes with a range per output channel (4 to 8 bits instead of 32), which is what lets three networks fit into a 28 MB zip.
+
+#%% writefile code/src/seg_models.py E
+
+#%% code
+sys.path.insert(0, str(OUT / "code/src"))
+import seg_models as M
+
+UNET = {"arch": "resattunet", "base": 32, "levels": 6, "max_ch": 256, "blocks": 2, "gates": True, "tf_layers": 2}
+CNX = {"arch": "convnext_unet", "variant": "tiny", "blocks": 2, "gates": True, "tf_layers": 0, "drop_path": 0.1,
+       "dec_max": 384, "stages": 3}
+RESULTS["models"] = {}
+for name, config in (("residual attention U-Net", UNET), ("ConvNeXt-Tiny U-Net", CNX)):
+    net = M.build(config)
+    n = sum(p.numel() for p in net.parameters())
+    RESULTS["models"][config["arch"]] = n
+    print("{:26s} {:,} parameters".format(name, n))
+    if config["arch"] == "resattunet":
+        print("  channels per level:", [min(32 * 2 ** k, 256) for k in range(6)], "| transformer layers at 1/32:", config["tf_layers"])
+del net
+
+# The three input channels for one frame.
+inp = M.prepare(torch.from_numpy(X[picks[1]])[None])[0].numpy()
+fig, axes = plt.subplots(1, 3, figsize=(15, 3.6))
+for ax, channel, title in zip(axes, inp, ("standardised grey", "data mask (0 = padding)", "depth below the top padding / 256 rows")):
+    im = ax.imshow(channel, cmap="gray" if title.startswith("stand") else "viridis", aspect="auto")
+    ax.set_title(title); ax.set_xticks([]); ax.set_yticks([])
+    fig.colorbar(im, ax=ax)
+fig.tight_layout()
+show(fig, "model_inputs")
+
+#%% md
+## 6. Training
+
+**Recipe**, the same for every network of ours:
+
+- random full-height crops of 1024 x 896, batch 4, left-right flips, and gamma, contrast and brightness jitter (batch 2 and twice the iterations when the first cell found a small GPU);
+- AdamW (weight decay 0.01), learning rate 1e-3 (1e-4 for the pretrained ConvNeXt encoder), 100 warm-up iterations, then cosine decay to 1 %;
+- mixed precision, gradient clipping at 1.0;
+- the weights used for prediction are an exponential moving average of the training weights (decay 0.999);
+- **800 iterations.** Cross-validation showed that validation IoU peaks after 600 to 1000 iterations and then falls as the network memorises the training frames (section 8).
+
+**Labels aligned per flight segment.** Section 2.6 showed that the expert lines sit a few rows above or below the dark band, by an amount that differs between flights. For training, the masks of 21 frames are moved by whole rows (-1 to +3) so that all flights follow one convention. The table of shifts was estimated once, outside this notebook, from out-of-fold predictions of the 5-fold cross-validation: for every flight segment, the whole-row shift that makes the predictions fit that segment's masks best. Validation always uses the original, unmoved masks.
+
+#%% code
+LABEL_SHIFT = @@LABEL_SHIFT@@   # rows to move a frame's expert mask down before training (other frames: 0)
+
+
+class Sampler:
+    """Random crops with flips and intensity jitter, built on the GPU."""
+
+    def __init__(self, x, y, crop_h, crop_w, seed):
+        self.x, self.y = x, y
+        self.h, self.w = min(crop_h, x.shape[1]), min(crop_w, x.shape[2])
+        self.top, self.bottom = M.padding(x)
+        self.gen = torch.Generator().manual_seed(seed)
+
+    def batch(self, size):
+        n, full_h, full_w = self.x.shape
+        idx = torch.randint(0, n, (size,), generator=self.gen).tolist()
+        y0 = torch.randint(0, full_h - self.h + 1, (size,), generator=self.gen).tolist()
+        x0 = torch.randint(0, full_w - self.w + 1, (size,), generator=self.gen).tolist()
+        flip = (torch.rand(size, generator=self.gen) < 0.5).tolist()
+        xs, ys, tops, bottoms = [], [], [], []
+        for i, a, b, f in zip(idx, y0, x0, flip):
+            parts = [self.x[i, a:a + self.h, b:b + self.w], self.y[i, a:a + self.h, b:b + self.w],
+                     self.top[i, b:b + self.w], self.bottom[i, b:b + self.w]]
+            if f:
+                parts = [p.flip(-1) for p in parts]
+            for store, p in zip((xs, ys, tops, bottoms), parts):
+                store.append(p)
+        xb, yb = torch.stack(xs), torch.stack(ys)
+        r = torch.rand(size, 3, generator=self.gen).to(xb.device)
+        gamma = torch.exp((r[:, 0] - 0.5) * 0.6).view(-1, 1, 1)
+        contrast = (0.8 + 0.4 * r[:, 1]).view(-1, 1, 1)
+        bright = ((r[:, 2] - 0.5) * 0.16).view(-1, 1, 1)
+        g = (xb.float() / 255.0).clamp_min(1e-4) ** gamma
+        g = ((g - 0.57) * contrast + 0.57 + bright).clamp(0.0, 1.0)
+        grey = torch.where(xb == 255, torch.ones_like(g), g)          # padding stays white
+        inp = M.prepare(xb, grey, torch.stack(tops), torch.stack(bottoms), torch.tensor(y0, device=xb.device), full_h)
+        return inp, yb.float().unsqueeze(1)
+
+
+def loss_fn(logits, target):
+    """Cross-entropy plus soft Dice, the Dice term per image."""
+    prob = torch.sigmoid(logits)
+    inter = (prob * target).sum(dim=(1, 2, 3))
+    dice = 1.0 - (2.0 * inter + 1.0) / (prob.sum(dim=(1, 2, 3)) + target.sum(dim=(1, 2, 3)) + 1.0)
+    return F.binary_cross_entropy_with_logits(logits, target) + dice.mean()
+
+
+class EMA:
+    """Exponential moving average of the weights."""
+
+    def __init__(self, model, decay):
+        self.decay, self.n = decay, 0
+        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model):
+        self.n += 1
+        d = min(self.decay, (1 + self.n) / (10 + self.n))
+        for k, v in model.state_dict().items():
+            if v.dtype.is_floating_point:
+                self.shadow[k].mul_(d).add_(v.detach(), alpha=1 - d)
+            else:
+                self.shadow[k].copy_(v)
+
+
+def lr_at(it, iters, warmup=100):
+    """Multiplier of the base learning rate: linear warm-up, then cosine decay to 1 %."""
+    if it < warmup:
+        return (it + 1) / warmup
+    return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * (it - warmup) / max(1, iters - warmup)))
+
+
+def to_gpu(net):
+    return net.to(device).to(memory_format=torch.channels_last)
+
+
+@torch.no_grad()
+def predict_prob(nets, image, tta=True):
+    """uint8 radargram (H,W) -> probability map: mean over the networks and, with tta, over the left-right flip."""
+    assert image.shape[0] % 32 == 0 and image.shape[1] % 32 == 0
+    x = torch.from_numpy(image).to(device)[None]
+    total, n = 0.0, 0
+    for net in nets:
+        for flip in ((False, True) if tta else (False,)):
+            inp = M.prepare(x.flip(-1) if flip else x).contiguous(memory_format=torch.channels_last)
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                logits = net(inp)
+            p = torch.sigmoid(logits.float())[0, 0]
+            total = total + (p.flip(-1) if flip else p)
+            n += 1
+    return (total / n).cpu().numpy()
+
+
+def train_network(name, config, train_idx, seed, val_idx=None, iters=ITERS, lr=1e-3, encoder_lr=1e-4, eval_every=100):
+    """Train one network on the frames train_idx. Returns its averaged weights, the log and the cost."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    x = torch.from_numpy(X[train_idx]).to(device)
+    y = torch.from_numpy(np.stack([moved(Y[i], rows=LABEL_SHIFT.get(STEMS[i], 0)) for i in train_idx])).to(device)
+    model = M.build(config)
+    encoder = []
+    if config["arch"] == "convnext_unet":       # ImageNet weights from torchvision; needed for training only
+        import torchvision
+        source = getattr(torchvision.models, "convnext_" + config["variant"])(weights="DEFAULT")
+        kept = {k: v for k, v in source.features.state_dict().items() if int(k.split(".")[0]) < len(model.features)}
+        model.features.load_state_dict(kept, strict=True)
+        encoder = list(model.features.parameters())
+        del source
+    model, averaged = to_gpu(model), to_gpu(M.build(config))
+    ema = EMA(model, 0.999)
+    encoder_ids = {id(p) for p in encoder}
+    groups = [{"params": [p for p in model.parameters() if id(p) not in encoder_ids], "base_lr": lr}]
+    if encoder:
+        groups.append({"params": encoder, "base_lr": encoder_lr})
+    optimiser = torch.optim.AdamW(groups, lr=lr, weight_decay=1e-2)
+    scaler = torch.amp.GradScaler("cuda")
+    sampler = Sampler(x, y, CROP_H, CROP_W, seed)
+    torch.cuda.reset_peak_memory_stats()
+    history, running, n, bad, t0 = [], 0.0, 0, 0, time.time()
+    model.train()
+    for it in range(iters):
+        for group in optimiser.param_groups:
+            group["lr"] = group["base_lr"] * lr_at(it, iters)
+        inp, target = sampler.batch(BATCH)
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            logits = model(inp.contiguous(memory_format=torch.channels_last))
+        loss = loss_fn(logits.float(), target)
+        optimiser.zero_grad(set_to_none=True)
+        if not torch.isfinite(loss):            # a half-precision overflow: go back to the averaged weights
+            bad += 1
+            if bad > 20:
+                raise RuntimeError("the loss was not finite {} times".format(bad))
+            model.load_state_dict(ema.shadow)
+            continue
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimiser)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(optimiser)
+        scaler.update()
+        ema.update(model)
+        running += float(loss.detach()); n += 1
+        if (it + 1) % eval_every == 0 or it + 1 == iters:
+            row = {"iter": it + 1, "train_loss": running / n}
+            line = "{} | iteration {:4d} | training loss {:.4f}".format(name, it + 1, running / n)
+            running, n = 0.0, 0
+            if val_idx is not None:             # plain forward pass of the averaged weights, original masks
+                averaged.load_state_dict(ema.shadow)
+                averaged.eval()
+                s = score([predict_prob([averaged], X[i], tta=False) >= THRESHOLD for i in val_idx], val_idx)
+                row["val_macro_iou"] = s["macro_iou"]
+                line += " | validation macro IoU {:.4f}".format(s["macro_iou"])
+            history.append(row)
+            print(line + " | {:.1f} min".format((time.time() - t0) / 60))
+    out = {"name": name, "config": config, "state": {k: v.detach().cpu() for k, v in ema.shadow.items()},
+           "history": history, "minutes": (time.time() - t0) / 60, "peak_gb": torch.cuda.max_memory_allocated() / 2 ** 30}
+    del model, averaged, optimiser, x, y, sampler
+    torch.cuda.empty_cache()
+    return out
+
+
+def load_net(run, bits=32):
+    """Network of a finished run, ready for prediction; bits < 32 rounds the weights as the submission file stores them."""
+    net = M.build(run["config"])
+    net.load_state_dict(run["state"] if bits == 32 else M.unpack_state(M.pack_state(run["state"], bits)))
+    return to_gpu(net).eval()
+
+#%% md
+### 6.1 Training on the 80 % part
+
+Two residual attention U-Nets that differ only in the random seed, and the ConvNeXt-Tiny U-Net. The validation IoU printed during training is a plain forward pass on the 14 validation frames at threshold 0.25; it is only watched, nothing is selected with it: every run uses the weights after the last iteration.
+
+#%% code
+RUNS = {}
+for name, config, seed in (("U-Net A", UNET, 0), ("ConvNeXt U-Net", CNX, 0), ("U-Net B", UNET, 1)):
+    RUNS[name] = train_network(name, config, TRAIN_IDX, seed, VAL_IDX)
+    print("{}: {:.1f} min, peak GPU memory {:.1f} GB\n".format(name, RUNS[name]["minutes"], RUNS[name]["peak_gb"]))
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.4))
+for name, run in RUNS.items():
+    its = [h["iter"] for h in run["history"]]
+    axes[0].plot(its, [h["train_loss"] for h in run["history"]], marker="o", ms=3, label=name)
+    axes[1].plot(its, [h["val_macro_iou"] for h in run["history"]], marker="o", ms=3, label=name)
+axes[1].axhline(BASE_VAL["macro_iou"], color="k", ls="--", lw=1, label="starter baseline")
+axes[0].set_xlabel("iteration"); axes[0].set_ylabel("training loss (cross-entropy + Dice)"); axes[0].legend(frameon=False)
+axes[1].set_xlabel("iteration"); axes[1].set_ylabel("validation macro IoU (threshold 0.25)"); axes[1].legend(frameon=False)
+fig.tight_layout()
+show(fig, "training_curves")
+RESULTS["training"] = {name: {"minutes": run["minutes"], "peak_gb": run["peak_gb"], "history": run["history"]}
+                       for name, run in RUNS.items()}
+
+#%% md
+The two U-Nets reach their best validation score around iteration 600 and lose a little by iteration 800 (0.002 and 0.007). The ConvNeXt U-Net passes its best after about 300 iterations and then declines, as networks with a pretrained encoder also did in cross-validation. A shorter schedule for this member was not cross-validated, so it stays at 800 iterations, the setting of the cross-validated ensemble (section 8).
+
+## 7. Validation results against the baseline
+
+Every network predicts the 14 validation frames, averaged with its prediction for the left-right flipped frame. The ensemble is the mean of the three probability maps. The last row is the ensemble **as it is in the submitted zip**: weights rounded to 4 bits (U-Nets) and 6 bits (ConvNeXt) and no flip averaging, because the scoring server is CPU-only and has no time for six passes per frame.
+
+#%% code
+nets = {name: load_net(run) for name, run in RUNS.items()}
+PROB = {name: np.stack([predict_prob([net], X[i]) for i in VAL_IDX]) for name, net in nets.items()}
+PROB["Ensemble of the three"] = np.mean([PROB[name] for name in RUNS], axis=0)
+packed = [load_net(RUNS["U-Net A"], 4), load_net(RUNS["ConvNeXt U-Net"], 6), load_net(RUNS["U-Net B"], 4)]
+PROB["Ensemble as submitted (4/6/4-bit weights, no flip)"] = np.stack([predict_prob(packed, X[i], tta=False) for i in VAL_IDX])
+del packed
+
+VAL_SCORES = {"Starter baseline (threshold 0.5)": BASE_VAL}
+for name in ("U-Net A", "U-Net B", "ConvNeXt U-Net"):
+    VAL_SCORES[name + " (threshold 0.5)"] = score(PROB[name] >= 0.5, VAL_IDX)
+    VAL_SCORES[name + " (threshold 0.25)"] = score(PROB[name] >= THRESHOLD, VAL_IDX)
+for name in ("Ensemble of the three", "Ensemble as submitted (4/6/4-bit weights, no flip)"):
+    VAL_SCORES[name + " (threshold 0.25)"] = score(PROB[name] >= THRESHOLD, VAL_IDX)
+
+columns = {"macro_iou": "IoU", "macro_p": "Precision", "macro_r": "Recall", "macro_f1": "F1", "micro_iou": "IoU, pixels pooled"}
+table = pd.DataFrame({label: [s[key] for s in VAL_SCORES.values()] for key, label in columns.items()}, index=list(VAL_SCORES))
+table["IoU gain over baseline"] = table["IoU"] - BASE_VAL["macro_iou"]
+print("14 validation frames; the first four columns are means over the frames, as on the leaderboard")
+display(table.round(4))
+RESULTS["validation"] = VAL_SCORES
+
+#%% code
+ENSEMBLE = "Ensemble of the three"
+ens_pred = PROB[ENSEMBLE] >= THRESHOLD
+base_pred = np.stack(load_predictions(OUT / "baseline/pred", VAL_IDX))
+ens_iou = np.array(VAL_SCORES[ENSEMBLE + " (threshold 0.25)"]["per_image_iou"])
+base_iou = np.array(BASE_VAL["per_image_iou"])
+
+fig, axes = plt.subplots(1, 2, figsize=(16, 4.2), gridspec_kw={"width_ratios": [2.2, 1]})
+by = np.argsort(base_iou)
+pos = np.arange(len(VAL))
+axes[0].bar(pos - 0.2, base_iou[by], 0.4, label="starter baseline", color="0.6")
+axes[0].bar(pos + 0.2, ens_iou[by], 0.4, label="our ensemble", color="tab:green")
+axes[0].set_xticks(pos); axes[0].set_xticklabels([VAL[k][5:] for k in by], rotation=60, ha="right")
+axes[0].set_ylabel("IoU"); axes[0].legend(frameon=False)
+axes[0].set_title("Per validation frame: better on {} of {} frames".format(int((ens_iou > base_iou).sum()), len(VAL)))
+
+thresholds = np.arange(0.05, 0.75, 0.05)
+for name, colour in (("U-Net A", "tab:blue"), ("ConvNeXt U-Net", "tab:orange"), (ENSEMBLE, "tab:green")):
+    axes[1].plot(thresholds, [score(PROB[name] >= t, VAL_IDX)["macro_iou"] for t in thresholds], marker="o", ms=3, color=colour, label=name)
+axes[1].axhline(BASE_VAL["macro_iou"], color="k", ls="--", lw=1, label="starter baseline (0.5)")
+axes[1].axvline(THRESHOLD, color="0.5", ls=":", lw=1)
+axes[1].set_xlabel("probability threshold"); axes[1].set_ylabel("validation macro IoU"); axes[1].legend(frameon=False, fontsize=8)
+axes[1].set_title("Effect of the threshold")
+fig.tight_layout()
+show(fig, "validation_comparison")
+RESULTS["validation_extra"] = {"frames_better": int((ens_iou > base_iou).sum()),
+                               "threshold_sweep": {name: [score(PROB[name] >= t, VAL_IDX)["macro_iou"] for t in thresholds]
+                                                   for name in ("U-Net A", "ConvNeXt U-Net", ENSEMBLE)},
+                               "thresholds": [float(t) for t in thresholds]}
+
+#%% md
+**Result on the 80/20 split.** The ensemble reaches a macro IoU of 0.188 against 0.150 for the starter baseline (+0.038, a quarter more) and is better on all 14 validation frames. The two U-Nets alone reach 0.183 and 0.184, the ConvNeXt U-Net 0.161. Lowering the threshold from 0.5 to 0.25 adds 0.004 to 0.008 per network, and averaging the three adds about 0.004 over the best single one. The weights rounded for the package and the single pass per network cost 0.002. Against the baseline, recall rises more (0.28 to 0.37) than precision (0.23 to 0.26).
+
+**How far off are the predictions?** Exact-pixel scores hide whether a predicted line is on a wrong layer or one row beside the right one. The table counts a predicted pixel as correct when an expert pixel lies within k rows of it in the same column (precision), and an expert pixel as found when a predicted pixel lies within k rows (recall), pooled over the validation frames.
+
+#%% code
+def within_rows(pred, truth, k):
+    reach = np.ones((2 * k + 1, 1), bool)
+    near_truth = ndi.binary_dilation(truth, structure=reach) if k else truth
+    near_pred = ndi.binary_dilation(pred, structure=reach) if k else pred
+    return (pred & near_truth).sum(), pred.sum(), (truth & near_pred).sum(), truth.sum()
+
+
+rows = {}
+for name, preds in (("Starter baseline", base_pred), ("Our ensemble", ens_pred)):
+    for k in (0, 1, 2, 5):
+        a = np.sum([within_rows(p, Y[i], k) for p, i in zip(preds, VAL_IDX)], axis=0)
+        rows[(name, "within {} rows".format(k) if k else "exact pixel")] = {"precision": a[0] / max(a[1], 1), "recall": a[2] / max(a[3], 1)}
+tolerance = pd.DataFrame(rows).T
+display(tolerance.round(3))
+RESULTS["tolerance"] = {"{} | {}".format(*k): {m: float(x) for m, x in v.items()} for k, v in rows.items()}
+
+#%% md
+**What the predictions look like.** Green: predicted and labelled. Red: predicted, not labelled. Blue: labelled, not predicted. Shown are the validation frames with the highest, the median and the lowest ensemble IoU, each as a 256 x 512 window around its labels.
+
+#%% code
+def errors(grey, pred, truth):
+    rgb = np.repeat(grey[:, :, None], 3, axis=2).astype(np.float32) * 0.55 + 110
+    rgb[pred & truth] = (0, 200, 0)
+    rgb[pred & ~truth] = (235, 40, 40)
+    rgb[~pred & truth] = (40, 90, 255)
+    return rgb.astype(np.uint8)
+
+
+ranked = np.argsort(ens_iou)
+chosen = [int(ranked[-1]), int(ranked[len(ranked) // 2]), int(ranked[0])]
+fig, axes = plt.subplots(3, 3, figsize=(16, 8.6))
+for row, k in enumerate(chosen):
+    i = VAL_IDX[k]
+    rr, cc = np.nonzero(Y[i])
+    r0 = int(np.clip(np.median(rr) - 128, 0, H - 256)); c0 = int(np.clip(np.median(cc) - 256, 0, W - 512))
+    window = (slice(r0, r0 + 256), slice(c0, c0 + 512))
+    axes[row, 0].imshow(X[i][window], cmap="gray", vmin=0, vmax=255, interpolation="nearest")
+    axes[row, 0].set_ylabel(VAL[k][5:])
+    axes[row, 1].imshow(errors(X[i], base_pred[k], Y[i])[window], interpolation="nearest")
+    axes[row, 2].imshow(errors(X[i], ens_pred[k], Y[i])[window], interpolation="nearest")
+    axes[row, 1].set_title("starter baseline, frame IoU {:.3f}".format(base_iou[k]))
+    axes[row, 2].set_title("our ensemble, frame IoU {:.3f}".format(ens_iou[k]))
+    for ax in axes[row]:
+        ax.set_xticks([]); ax.set_yticks([])
+axes[0, 0].set_title("radargram")
+fig.tight_layout()
+show(fig, "validation_examples")
+
+#%% md
+## 8. Cross-validation: how the settings were chosen
+
+Fourteen validation frames are few: per-frame IoU ranges from below 0.05 to above 0.3, so a difference of 0.01 between two settings on these frames could be chance. All decisions were therefore made by **5-fold cross-validation grouped by flight segment** over all 70 frames (fold 0 is the validation part used above). Each frame is predicted by a network that did not train on it or on any frame of its flight segment, and the 70 out-of-fold scores are averaged.
+
+That study was run on our lab server with the same model file and the same training recipe as in this notebook. It took far longer than a notebook session (more than twenty configurations, five networks each), so it is **not re-run here**; the cell below only records its results. All values are macro IoU over the 70 out-of-fold frames, scored against the original masks.
+
+#%% code
+CV = pd.DataFrame([
+    # what, setting, macro IoU out of fold, comment
+    ("Training length", "residual attention U-Net (42.5 M), 800 iterations, threshold 0.5", 0.1738, ""),
+    ("Training length", "the same, 3000 iterations", 0.1413, "longer training memorises: -0.03"),
+    ("Learning rate", "the same, 800 iterations, learning rate 3e-4 instead of 1e-3", 0.1642, ""),
+    ("Threshold", "800 iterations, threshold 0.25 instead of 0.5", 0.1786, "+0.005"),
+    ("Aligned labels", "trained on labels aligned per flight segment, threshold 0.25", 0.1822, "+0.004"),
+    ("Size", "deep levels capped at 256 channels (16.1 M), three seeds", 0.1818, "0.1834 / 0.1818 / 0.1803: no loss from the cap"),
+    ("Size", "deep levels capped at 192 channels (9.9 M), four seeds", 0.1792, "0.1799 / 0.1794 / 0.1787 / 0.1790"),
+    ("Pretrained encoder", "ConvNeXt-Small U-Net (61.2 M), ImageNet", 0.1715, "no better than training from scratch"),
+    ("Pretrained encoder", "ConvNeXt-Tiny, 3 stages (15.5 M), ImageNet, two seeds", 0.1741, ""),
+    ("Pretrained encoder", "DINOv2 ViT-B/14 U-Net (108.9 M)", 0.1713, ""),
+    ("Pretrained encoder", "SAM 2.1 Hiera base-plus U-Net (82.1 M)", 0.1798, "best pretrained encoder, inside the seed range of the scratch U-Net"),
+    ("Loss", "Lovasz hinge added to the loss from iteration 400 (weight 0.3)", 0.1460, "worse"),
+    ("Ensemble", "two capped U-Nets, weights at 4 bits", 0.1867, ""),
+    ("Ensemble", "two capped U-Nets + ConvNeXt-Tiny, weights at 4/6/4 bits (28 MB zip)", 0.1898, "the submitted set-up, with flip averaging"),
+    ("Ensemble", "the same without flip averaging, as the server runs it", 0.1888, ""),
+    ("Ensemble", "four full-size networks (U-Net x2, ConvNeXt-Small, DINOv2), 242 MB", 0.1928, "too large for the scoring server"),
+    ("Reference", "starter baseline, 14 validation frames only", 0.1560, "not cross-validated"),
+], columns=["question", "setting", "macro IoU (out of fold)", "note"])
+display(CV)
+RESULTS["cv"] = CV.to_dict(orient="records")
+
+#%% md
+The last row is an earlier training run of the starter baseline with the same settings; the run in section 4 of this notebook reached 0.150 on the same 14 frames.
+
+What the cross-validation showed:
+
+- **Train short.** Every network peaks after a few hundred iterations and then loses validation IoU while the training loss keeps falling. 800 iterations is the setting used throughout.
+- **A lower threshold** (0.25) helps a little and consistently.
+- **Aligning the labels per flight** helps a little; most of the remaining error is which layers the expert chose to trace, and that cannot be learned from 70 frames.
+- **Bigger or pretrained encoders do not help.** ConvNeXt, DINOv2 and SAM 2.1 encoders all land at or below the U-Net trained from scratch. They are useful only as a different member of an ensemble.
+- **The size limit costs little.** A U-Net with 38 % of the parameters scores the same, and weights rounded to 4 bits (6 for the ConvNeXt) change the score by less than 0.001.
+- **The ensemble of three small networks** (0.190) recovers most of the gap between one network (0.182) and the large four-network mix (0.193) that the server could not run.
+
+## 9. Final networks and the Codabench submission
+
+For the submission the three networks are trained once more, with the same recipe, on **all 70 frames**; there is nothing left to validate on, which is why the settings had to be fixed beforehand. The packaging script below builds the zip the server expects: `model.py` (the model file of section 5 followed by the inference code), one weights file `model.pt`, `requirements.txt` and `README.md`.
+
+What the inference code has to cope with on the scoring server (found from the logs of our own uploads):
+
+- **PyTorch 1.6, CPU only.** The model file avoids everything newer, and the package was tested in a PyTorch 1.6 / Python 3.6 environment on two CPU threads.
+- **Size.** Only zips of about 30 MB ran, so the weights are stored as 4-bit (U-Nets) and 6-bit (ConvNeXt) integer codes: 28 MB for three networks.
+- **Time.** One pass of one network over one frame takes several seconds on the server's CPU. The code runs only the top 768 rows (no training label lies below row 632), works in windows of 512 columns to keep memory low, and has a time budget: each frame gets an equal share of the time left, and a network's pass is skipped when it would not fit.
+- **Row shift for two flights.** For the two flight segments whose expert labels sit 3 rows higher than the common convention (`20120404_01`, `20120507_06`; found by leave-one-out on the training frames), the predicted mask is moved 3 rows up when the file name carries that segment. For every other file name nothing is moved.
+
+#%% writefile code/scripts/make_submission.py make_submission
+
+#%% code
+SEGMENT_SHIFT = {"20120404_01": -3, "20120507_06": -3}      # rows to move the predicted mask down, by flight segment
+NOTE = ("Two residual attention U-Nets and one U-Net on a three-stage ConvNeXt-Tiny encoder, trained for {} iterations "
+        "(batch {}) on expert labels aligned per flight segment; settings chosen by 5-fold cross-validation. The top 768 rows "
+        "of a frame are run (no training label lies below row 632). The mask of a frame whose file name carries flight segment "
+        "20120404_01 or 20120507_06 is moved 3 rows up to match the labels of that segment. Runs on PyTorch 1.6 and newer "
+        "(Python 3.6 and newer), CPU or GPU.").format(ITERS, BATCH)
+
+if TRAIN_FINAL:
+    ALL_IDX = list(range(len(STEMS)))
+    FINAL = [train_network("final U-Net A", UNET, ALL_IDX, 0, eval_every=200),
+             train_network("final ConvNeXt U-Net", CNX, ALL_IDX, 0, eval_every=200),
+             train_network("final U-Net B", UNET, ALL_IDX, 1, eval_every=200)]
+    checkpoints = []
+    (OUT / "code/checkpoints").mkdir(exist_ok=True)
+    for k, run in enumerate(FINAL):
+        path = OUT / "code/checkpoints" / "final_{}.pt".format(k)
+        torch.save({"model": run["state"], "config": run["config"], "iter": ITERS, "metrics": None}, path)
+        checkpoints.append(str(path))
+    (OUT / "code/segment_shifts.json").write_text(json.dumps({"segment_shift": SEGMENT_SHIFT}))
+    done = subprocess.run([sys.executable, "-I", "code/scripts/make_submission.py", "--name", "ens3_slim", "--ckpt", *checkpoints,
+                           "--bits", "4,6,4", "--threshold", str(THRESHOLD), "--order", "0,1,2", "--rel-cost", "1,1,1",
+                           "--rows", "768", "--tile", "512", "448", "--time-budget", "800",
+                           "--segment-shifts", "code/segment_shifts.json", "--note", NOTE], capture_output=True, text=True)
+    print(done.stdout.strip().replace(str(OUT) + "/", "") or done.stderr[-2000:])
+    ZIP = OUT / "code/submissions/ens3_slim.zip"
+    print("zip contents:", {i.filename: i.file_size for i in zipfile.ZipFile(ZIP).infolist()})
+    RESULTS["package"] = {"zip_bytes": ZIP.stat().st_size, "final_minutes": [r["minutes"] for r in FINAL]}
+
+#%% md
+**Check of the package.** The zip is unpacked into an empty folder and `model.py` is called exactly as the scoring server calls it, on the 70 training radargrams. The masks are then checked (one per image, same size, only 0 and 255) and scored.
+
+The score printed here is on frames **the networks were trained on**. That is also what the Codabench leaderboard measures in the Development phase: the log of our first finished upload lists 70 test images with the file names of the training set. It is a check that the package works and a preview of the leaderboard number, not an estimate of accuracy on new radargrams. The estimate for new radargrams is the cross-validated 0.19 of section 8.
+
+#%% code
+if TRAIN_FINAL:
+    unpacked, pred_dir = OUT / "package_check/unzipped", OUT / "package_check/pred"
+    for d in (unpacked, pred_dir):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+    zipfile.ZipFile(ZIP).extractall(unpacked)
+    t0 = time.time()
+    done = subprocess.run([sys.executable, "-I", "model.py", "--weights_dir", ".", "--images", str(RAW), "--output", str(pred_dir)],
+                          cwd=unpacked, capture_output=True, text=True)
+    lines = done.stdout.strip().splitlines()
+    print("\n".join(lines[:2] + ["..."] + lines[-2:]) if done.returncode == 0 else done.stderr[-2000:])
+    print("exit code {} | {:.0f} s on this GPU".format(done.returncode, time.time() - t0))
+    files = sorted(pred_dir.glob("*_pred.png"))
+    ok = len(files) == len(STEMS) and all(
+        np.asarray(Image.open(f)).shape == (H, W) and set(np.unique(np.asarray(Image.open(f))).tolist()) <= {0, 255} for f in files)
+    print("{} masks written; all {} x {} and binary 0/255: {}".format(len(files), H, W, ok))
+    PACKAGE_TRAIN = score(load_predictions(pred_dir, ALL_IDX), ALL_IDX)
+    print("on the 70 training frames (fit, not accuracy): macro IoU {:.4f} P {:.4f} R {:.4f} F1 {:.4f}".format(
+        PACKAGE_TRAIN["macro_iou"], PACKAGE_TRAIN["macro_p"], PACKAGE_TRAIN["macro_r"], PACKAGE_TRAIN["macro_f1"]))
+    RESULTS["package"].update(train_fit=PACKAGE_TRAIN, masks_ok=bool(ok))
+
+#%% md
+### Codabench results
+
+The zip uploaded to Codabench (`ens3_slim.zip`) was built on our lab server on 2026-12-02 by this packaging script from three networks trained with this recipe. Running this notebook again gives an equivalent package, not a bit-identical one, because GPU training is not exactly repeatable.
+
+| submission | what it is | Codabench score (F1) |
+|---|---|---|
+| `baseline.zip` | starter baseline re-trained as in section 4 | 0.28 |
+| `unet_small_3000.zip` | one residual attention U-Net, an early test of what the server can run | 0.39 |
+| **`ens3_slim.zip`** | **the three-network ensemble of this notebook** | **0.44** |
+
+Each of these agrees with the F1 computed locally on the 70 training frames (0.28, 0.39, 0.45 to 0.46). The leaderboard screenshot is in the report.
+
+**Reading these numbers.** In the Development phase the server scores the 70 training frames, so 0.44 says how well the three networks fit frames they have seen. On frames they have not seen, cross-validation gives a macro IoU of about 0.19 (section 8), against 0.15 for the starter baseline on the validation split (section 7). The hidden test set of 30 radargrams is scored in the Final phase.
+
+#%% code
+RESULTS["minutes_total"] = (time.time() - T_START) / 60
+(OUT / "results.json").write_text(json.dumps(RESULTS, indent=1))
+print("saved results.json and {} figures | whole notebook: {:.0f} min".format(
+    len(list((OUT / "figures").glob("*.png"))), RESULTS["minutes_total"]))

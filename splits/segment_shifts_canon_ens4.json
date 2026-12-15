@@ -1,0 +1,15 @@
+{
+ "runs": [
+  "res_canon_seg",
+  "res_canon_seg_s1",
+  "cnx_canon_seg",
+  "dino_canon_seg"
+ ],
+ "threshold": 0.25,
+ "min_gain": 0.05,
+ "min_frames": 2,
+ "segment_shift": {
+  "20120404_01": -3,
+  "20120507_06": -3
+ }
+}

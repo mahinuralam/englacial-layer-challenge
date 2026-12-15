@@ -1,0 +1,28 @@
+# Environments and caches
+.venv/
+.venv_legacy/
+.conda_pkgs/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Downloaded data, pretrained weights, training output, weights
+data/
+runs/
+*.pt
+*.pth
+*.pkl
+
+# Generated submission packages (built by scripts/make_submission.py)
+submissions/
+
+# Organisers material: starter kit (https://github.com/iharp-institute/iHARP-AI-Advanced-Challenge) and handout
+starter_kit/
+instruction/
+
+# Working documents: notes, report, figures, study results, logs
+PROJECT_CONTEXT.md
+reports/
+
+# Machine-specific run queues
+scripts/experiments/queue_*.sh
